@@ -1,1 +1,212 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Flat-6 Sound</title>
+<style>
+body{margin:0;background:#0d0d0f;color:#eee;font-family:-apple-system,sans-serif;text-align:center;padding:24px 16px}
+#rpm{font-size:72px;font-weight:700;font-variant-numeric:tabular-nums}
+#sub{font-size:24px;color:#aaa}
+#bar{height:14px;background:#222;border-radius:7px;overflow:hidden;margin:16px 0}
+#fill{height:100%;width:0;background:#e33}
+button{font-size:20px;padding:14px 24px;margin:6px;border:0;border-radius:10px;background:#c00;color:#fff}
+label{display:block;margin:20px 0 4px;color:#aaa}
+input[type=range]{width:100%}
+#msg{color:#fb4;min-height:1.4em}
+</style>
+</head>
+<body>
+<button data-car="gt3">911 GT3</button><button data-car="p1" style="opacity:.4">McLaren P1</button>
+<div id="rpm">0</div><div id="sub">N ・ 0 km/h</div>
+<div id="bar"><div id="fill"></div></div>
+<button id="gps">GPSで開始</button><button id="sim">テスト走行</button><button id="rev">空ぶかし</button>
+<p id="msg"></p>
+<label>テスト速度 <span id="simv">0</span> km/h</label><input id="speed" type="range" min="0" max="200" value="0">
+<label>ギアの短さ(左ほど街乗りで高回転)</label><input id="scale" type="range" min="0.4" max="1" step="0.05" value="0.6">
+<label>こもり感(左ほど強い)</label><input id="muf" type="range" min="700" max="5000" step="100" value="2000">
+<label>音量</label><input id="vol" type="range" min="0" max="1" step="0.05" value="0.7">
+<script>
+const $=id=>document.getElementById(id);
+let TOP=[70,115,160,205,245,285,320], IDLE=900, RED=9000, car='gt3';
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const CARS={
+ gt3:{cyl:6,div:6,IDLE:900,RED:9000,TOP,turbo:false,spec:[
+ [900,{3:.19,4:.13,5:.2,6:1,7:.23,8:.24,9:.27,12:.25,18:.17}],
+ [3000,{2:.65,3:.85,4:.25,6:1,7:.3,8:.25,9:.5,10:.2,12:.55,13:.2,14:.2,15:.35,17:.25,18:.3}],
+ [5700,{2:.6,3:.85,4:.3,6:1,7:.2,9:.4,12:.27,15:.3,18:.22,21:.12}],
+ [8500,{1:.18,2:.3,3:.5,6:1,8:.13,9:.4,11:.12,12:.3,15:.2,18:.14}]]},
+ p1:{cyl:8,div:8,bright:0.75,drop:0.35,body:150,hall:0.35,fill:0.12,IDLE:1100,RED:8500,TOP:[80,125,175,225,275,320,350],turbo:true,spec:[
+ [1100,{4:.25,8:1,16:.7,24:.35,32:.25,40:.12}],
+ [3000,{4:.45,8:1,16:.5,24:.3,32:.15}],
+ [5500,{2:.2,4:.6,6:.2,8:1,12:.25,16:.4,24:.2}],
+ [8500,{4:.65,8:1,12:.3,16:.35,24:.15}]]}
+};
+let body,hallG,master,cab1,cab2,revUntil=0,blipUntil=0,cutUntil=0;
+let turboF,turboG,motor,motorG,boost=0,lastLoad=0,ac,bank,lp,drive,out,noiseBP,noiseG,noiseBuf;
+let mode=null,watch=null,fix=null,v=0,accel=0,gear=1,rpm=IDLE,thr=0,shiftUntil=0,prevT=0;
 
+function initAudio(){
+  if(ac){ac.resume();return;}
+  if(navigator.audioSession) navigator.audioSession.type='playback'; // iPhoneのマナーモードでも鳴らす
+  ac=new (window.AudioContext||window.webkitAudioContext)();
+  drive=ac.createGain();
+  const shaper=ac.createWaveShaper();
+  shaper.curve=Float32Array.from({length:1024},(_,i)=>Math.tanh(2.5*(i/511.5-1)));
+  lp=ac.createBiquadFilter(); lp.type='lowpass'; lp.Q.value=1.5;
+  out=ac.createGain(); out.gain.value=0;
+  buildBank(); drive.connect(shaper); shaper.connect(lp); lp.connect(out);
+  noiseBuf=ac.createBuffer(1,ac.sampleRate,ac.sampleRate);
+  const d=noiseBuf.getChannelData(0); for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+  const src=ac.createBufferSource(); src.buffer=noiseBuf; src.loop=true;
+  noiseBP=ac.createBiquadFilter(); noiseBP.type='bandpass'; noiseBP.Q.value=0.8;
+  noiseG=ac.createGain(); src.connect(noiseBP); noiseBP.connect(noiseG); noiseG.connect(out);
+  // 車内の響き: こもり(高音カット2段) + 低中音の厚み + 残響
+  master=ac.createGain();
+  body=ac.createBiquadFilter(); body.type='peaking'; body.frequency.value=CARS[car].body||330; body.Q.value=0.9; body.gain.value=5;
+  cab1=ac.createBiquadFilter(); cab2=ac.createBiquadFilter();
+  [cab1,cab2].forEach(x=>{x.type='lowpass'; x.Q.value=-3; x.frequency.value=+$('muf').value;});
+  const ir=ac.createBuffer(2,Math.floor(ac.sampleRate*0.25),ac.sampleRate);
+  for(let c=0;c<2;c++){const h=ir.getChannelData(c); for(let i=0;i<h.length;i++) h[i]=(Math.random()*2-1)*Math.exp(-i/(ac.sampleRate*0.045));}
+  const verb=ac.createConvolver(); verb.buffer=ir;
+  const wet=ac.createGain(); wet.gain.value=0.35;
+  const comp=ac.createDynamicsCompressor(); comp.threshold.value=-14; comp.ratio.value=3; comp.release.value=0.2;
+  // 長めの残響(P1の奥行き用)
+  const ir2=ac.createBuffer(2,Math.floor(ac.sampleRate*0.9),ac.sampleRate);
+  for(let c=0;c<2;c++){const h=ir2.getChannelData(c); let l=0; for(let i=0;i<h.length;i++){l+=0.15*(Math.random()*2-1-l); h[i]=l*Math.exp(-i/(ac.sampleRate*0.18));}}
+  const hall=ac.createConvolver(); hall.buffer=ir2; hallG=ac.createGain(); hallG.gain.value=CARS[car].hall||0;
+  cab2.connect(hall); hall.connect(hallG); hallG.connect(comp);
+  out.connect(master);
+  // P1用: ターボ(空気の高音)とモーターの高周波
+  turboG=ac.createGain(); turboG.gain.value=0; turboF=ac.createBiquadFilter(); turboF.type='bandpass'; turboF.Q.value=12;
+  src.connect(turboF); turboF.connect(turboG); turboG.connect(master);
+  motor=ac.createOscillator(); motorG=ac.createGain(); motorG.gain.value=0; motor.connect(motorG); motorG.connect(master); motor.start(); master.connect(body); body.connect(cab1); cab1.connect(cab2);
+  cab2.connect(comp); cab2.connect(verb); verb.connect(wet); wet.connect(comp); comp.connect(ac.destination);
+  src.start();
+}
+
+// 4つの回転域の音色を用意して混ぜる(div番目が点火周波数)
+function buildBank(){
+  if(bank) bank.forEach(x=>{x.o.stop(); x.g.disconnect();});
+  const C=CARS[car];
+  bank=C.spec.map(([at,h])=>{
+    const re=new Float32Array(64),im=new Float32Array(64);
+    for(let n=1;n<64;n++){const a=h[n]||(C.fill||0.5)/(n+4); re[n]=a*Math.cos(n*n*0.7); im[n]=a*Math.sin(n*n*0.7);}
+    const o=ac.createOscillator(),g=ac.createGain();
+    o.setPeriodicWave(ac.createPeriodicWave(re,im)); g.gain.value=0; o.connect(g); g.connect(drive); o.start();
+    return {at,o,g};
+  });
+}
+function setCar(id){
+  car=id; ({TOP,IDLE,RED}=CARS[id]); gear=1; rpm=IDLE;
+  document.querySelectorAll('[data-car]').forEach(b=>b.style.opacity=b.dataset.car===id?1:0.4);
+  if(ac){buildBank(); body.frequency.value=CARS[id].body||330; hallG.gain.value=CARS[id].hall||0;}
+}
+// ターボのブローオフ「プシュー」
+function whoosh(){
+  const s=ac.createBufferSource(),f=ac.createBiquadFilter(),g=ac.createGain(),t=ac.currentTime;
+  s.buffer=noiseBuf; f.type='bandpass'; f.frequency.value=1100; f.Q.value=0.7;
+  g.gain.setValueAtTime(+$('vol').value*0.5,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.35);
+  s.connect(f); f.connect(g); g.connect(master); s.start(t,0,0.4);
+}
+function pop(){
+  const s=ac.createBufferSource(),f=ac.createBiquadFilter(),g=ac.createGain(),t=ac.currentTime;
+  s.buffer=noiseBuf; f.type='bandpass'; f.frequency.value=300+Math.random()*900;
+  g.gain.setValueAtTime(+$('vol').value*(0.5+Math.random()*0.7),t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+0.07);
+  s.connect(f); f.connect(g); g.connect(master);
+  s.start(t,Math.random()*0.8,0.08);
+}
+
+function tick(ms){
+  requestAnimationFrame(tick);
+  const dt=clamp((ms-prevT)/1000,0.001,0.1); prevT=ms;
+  if(!ac||!mode) return;
+  let target=v, a=0;
+  if(mode==='sim'){ target=+$('speed').value/3.6; a=clamp((target-v)*1.2,-5,4); v+=a*dt; }
+  else if(fix){
+    // GPSは約1秒ごとなので、加速度で間を補間する
+    const age=(performance.now()-fix.t)/1000;
+    a=age<2.5?accel:0;
+    target=Math.max(0,fix.v+a*Math.min(age,1));
+    v+=(target-v)*Math.min(1,dt*3);
+  }
+  const kmh=v*3.6;
+  thr+=(clamp(0.15+a/2.5,0,1)-thr)*Math.min(1,dt*6);
+  const top=i=>TOP[i-1]*+$('scale').value;
+  const wheel=g=>kmh/top(g)*RED;
+  if(ms>shiftUntil){
+    if(gear<7 && wheel(gear)>3800+thr*5000){gear++; shiftUntil=ms+350; cutUntil=ms+90;}
+    else if(gear>1 && wheel(gear)<2000+thr*2500 && wheel(gear-1)<8200){gear--; shiftUntil=ms+350; blipUntil=ms+170;} // 回転合わせ
+  }
+  let goal=clamp(wheel(gear),IDLE,RED);
+  if(gear===1 && kmh<12) goal=Math.max(goal,IDLE+thr*2000);
+  // 空ぶかし: 停車中だけ。素早く吹け上がり、ゆっくり落ちる
+  const rev=kmh<3 && ms<revUntil;
+  if(rev){goal=8800; thr=1;}
+  const blip=ms<blipUntil, load=blip?1:thr;
+  if(blip) goal=Math.min(RED,goal+900);
+  rpm+=(goal-rpm)*Math.min(1,dt*(rev?6:kmh<3?2.5:blip?25:ms<shiftUntil?18:12));
+  const r=rpm+(rpm<1200?Math.random()*40-20:0), t=ac.currentTime, C=CARS[car], f=r*C.cyl/120*(1-(C.drop||0)*clamp((r-C.IDLE)/(C.RED-C.IDLE),0,1)); // drop: 高回転ほど音程を抑える
+  // 点火周波数
+  bank.forEach((x,i)=>{
+    const p=bank[i-1],n=bank[i+1]; let w=0;
+    if(r<=x.at) w=p?clamp((r-p.at)/(x.at-p.at),0,1):1;
+    else w=n?clamp((n.at-r)/(n.at-x.at),0,1):1;
+    x.o.frequency.setTargetAtTime(f/C.div,t,0.015); x.g.gain.setTargetAtTime(w,t,0.03);
+  });
+  drive.gain.setTargetAtTime(0.5+load*1.3,t,0.05);
+  lp.frequency.setTargetAtTime(600+r*0.35+load*3500,t,0.05);
+  const tb=C.turbo?load*clamp((r-2500)/4000,0,1):0;
+  boost+=(tb-boost)*Math.min(1,dt*(tb>boost?2.5:12)); // ターボは少し遅れて立ち上がる
+  if(C.turbo && lastLoad>0.6 && load<0.3 && boost>0.35) {whoosh(); boost=0;}
+  lastLoad=load;
+  turboF.frequency.setTargetAtTime(700+boost*900,t,0.05);
+  turboG.gain.setTargetAtTime(boost*0.25*+$('vol').value,t,0.05);
+  motor.frequency.setTargetAtTime(120+kmh*4,t,0.05);
+  motorG.gain.setTargetAtTime(C.turbo&&kmh>2?0.02*load*+$('vol').value:0,t,0.08);
+  noiseBP.frequency.setTargetAtTime(f*5,t,0.05);
+  noiseG.gain.setTargetAtTime(0.03+load*0.18*r/RED,t,0.05);
+  // 高回転で踏み込むと、こもりが開いて抜ける
+  const open=1+0.7*load*clamp((r-5000)/4000,0,1);
+  cab1.frequency.setTargetAtTime(+$('muf').value*open*(CARS[car].bright||1),t,0.08); cab2.frequency.setTargetAtTime(+$('muf').value*open*(CARS[car].bright||1),t,0.08);
+  out.gain.setTargetAtTime(+$('vol').value*(0.25+0.2*load+0.25*r/RED)*(ms<cutUntil?0.3:1),t,0.02);
+  if(a<-0.8 && rpm>3500 && Math.random()<dt*7) pop();
+  $('rpm').textContent=Math.round(rpm/10)*10;
+  $('sub').textContent=(kmh<1?'N':gear+'速')+' ・ '+Math.round(kmh)+' km/h';
+  $('fill').style.width=rpm/RED*100+'%';
+}
+requestAnimationFrame(tick);
+
+function dist(a,b){
+  const R=Math.PI/180, x=(b.longitude-a.longitude)*R*Math.cos((a.latitude+b.latitude)/2*R), y=(b.latitude-a.latitude)*R;
+  return Math.hypot(x,y)*6371000;
+}
+function onPos(p){
+  const c=p.coords;
+  if(c.accuracy>50){$('msg').textContent='GPS精度が低いです(±'+Math.round(c.accuracy)+'m)';return;}
+  let s=c.speed;
+  if(s==null||s<0) s=fix?dist(fix.c,c)/Math.max(0.2,(p.timestamp-fix.ts)/1000):0;
+  if(s<0.8) s=0;
+  if(fix){const dt=(p.timestamp-fix.ts)/1000; if(dt>0) accel=clamp((s-fix.v)/dt,-6,5);}
+  fix={v:s,c,ts:p.timestamp,t:performance.now()};
+  $('msg').textContent='GPS受信中';
+}
+async function keepAwake(){try{await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(mode&&!document.hidden){keepAwake();ac.resume();}});
+
+$('gps').onclick=()=>{
+  initAudio(); keepAwake(); mode='gps';
+  if(!navigator.geolocation){$('msg').textContent='位置情報が使えません';return;}
+  $('msg').textContent='GPSを待っています…';
+  if(watch!=null) navigator.geolocation.clearWatch(watch);
+  watch=navigator.geolocation.watchPosition(onPos,e=>$('msg').textContent='位置情報エラー: '+e.message+'(HTTPSで開いてください)',{enableHighAccuracy:true,maximumAge:0});
+};
+$('sim').onclick=()=>{initAudio(); mode='sim'; $('msg').textContent='下のスライダーで速度を変えてください';};
+$('rev').onclick=()=>{initAudio(); mode=mode||'sim'; revUntil=performance.now()+900;};
+document.querySelectorAll('[data-car]').forEach(b=>b.onclick=()=>setCar(b.dataset.car));
+$('speed').oninput=e=>$('simv').textContent=e.target.value;
+</script>
+</body>
+</html>
