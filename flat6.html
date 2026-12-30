@@ -19,11 +19,13 @@ input[type=range]{width:100%}
 </head>
 <body>
 <button data-car="gt3">911 GT3</button><button data-car="p1" style="opacity:.4">McLaren P1</button>
-<div style="color:#666;font-size:12px">ver.9</div>
+<div style="color:#666;font-size:12px">ver.10</div>
 <div id="rpm">0</div><div id="sub">N ・ 0 km/h</div>
 <div id="bar"><div id="fill"></div></div>
 <button id="gps">GPSで開始</button><button id="sim">テスト走行</button><button id="rev">空ぶかし</button>
 <p id="msg"></p>
+<p id="sensor" style="color:#888;font-size:13px"></p>
+<label>反応の先読み(大きいほど早い。行き過ぎるなら下げる)</label><input id="lead" type="range" min="0" max="1.5" step="0.1" value="0.8">
 <label>テスト速度 <span id="simv">0</span> km/h</label><input id="speed" type="range" min="0" max="200" value="0">
 <label>ギアの短さ(左ほど街乗りで高回転)</label><input id="scale" type="range" min="0.4" max="1" step="0.05" value="0.6">
 <label>こもり感(左ほど強い)</label><input id="muf" type="range" min="700" max="5000" step="100" value="2000">
@@ -129,11 +131,19 @@ function tick(ms){
   let target=v, a=0;
   if(mode==='sim'){ target=+$('speed').value/3.6; a=clamp((target-v)*1.2,-5,4); v+=a*dt; }
   else if(fix){
-    // GPSは約1秒ごとなので、加速度で間を補間する
-    const age=(performance.now()-fix.t)/1000;
-    a=age<2.5?accel:0;
-    target=Math.max(0,fix.v+a*Math.min(age,1));
-    v+=(target-v)*Math.min(1,dt*3);
+    const now=performance.now(), age=(now-fix.t)/1000, lead=+$('lead').value;
+    if(sensorOn()){
+      // GPSの測定時点から今までの速度変化を、センサーで足し込む
+      const from=fix.t-lead*1000;
+      let dv=0; for(const h of hist) if(h.t>from) dv+=h.dv;
+      target=Math.max(0,fix.v+clamp(dv,-8,8)); a=fwd();
+      v+=(target-v)*Math.min(1,dt*9);
+    }else{
+      a=age<2.5?accel:0;
+      target=Math.max(0,fix.v+a*Math.min(age+lead,1.8));
+      v+=(target-v)*Math.min(1,dt*6);
+    }
+    $('sensor').textContent=sensorOn()?'センサー併用中':'センサー学習中(何回か加速・減速すると有効になります)';
   }
   const kmh=v*3.6;
   thr+=(clamp(0.15+a/2.5,0,1)-thr)*Math.min(1,dt*6);
@@ -188,13 +198,39 @@ function dist(a,b){
   const R=Math.PI/180, x=(b.longitude-a.longitude)*R*Math.cos((a.latitude+b.latitude)/2*R), y=(b.latitude-a.latitude)*R;
   return Math.hypot(x,y)*6371000;
 }
+// ---- 加速度センサー併用 ----
+// 端末の向きは自由。GPSの加減速と照らし合わせて「前方向」を自動で学習する
+let acc=[0,0,0], sum=[0,0,0], cnt=0, prevMean=null, axis=[0,0,0], learned=0, hist=[], lastMotion=0;
+function onMotion(e){
+  const a=e.acceleration; if(!a||a.x==null) return;
+  const t=performance.now(), dt=clamp((t-lastMotion)/1000,0,0.1); lastMotion=t;
+  const k=Math.min(1,dt/0.12), raw=[a.x,a.y,a.z];
+  for(let i=0;i<3;i++){acc[i]+=(raw[i]-acc[i])*k; sum[i]+=raw[i];}
+  cnt++;
+  const f=fwd(); hist.push({t,dv:(Math.abs(f)<0.25?0:f)*dt});
+  while(hist.length && t-hist[0].t>3500) hist.shift();
+}
+function fwd(){
+  const n=Math.hypot(...axis);
+  return learned>3&&n>0 ? clamp((acc[0]*axis[0]+acc[1]*axis[1]+acc[2]*axis[2])/n,-6,6) : 0;
+}
+const sensorOn=()=>learned>3 && performance.now()-lastMotion<500;
+function learn(gpsA){
+  const mean=cnt?sum.map(x=>x/cnt):null; sum=[0,0,0]; cnt=0;
+  // GPSは約1秒遅れるので、1つ前の区間のセンサー値と比べる
+  if(prevMean && Math.abs(gpsA)>0.5){
+    for(let i=0;i<3;i++) axis[i]=axis[i]*0.97+prevMean[i]*gpsA;
+    learned+=Math.abs(gpsA);
+  }
+  prevMean=mean;
+}
 function onPos(p){
   const c=p.coords;
   if(c.accuracy>50){$('msg').textContent='GPS精度が低いです(±'+Math.round(c.accuracy)+'m)';return;}
   let s=c.speed;
   if(s==null||s<0) s=fix?dist(fix.c,c)/Math.max(0.2,(p.timestamp-fix.ts)/1000):0;
   if(s<0.8) s=0;
-  if(fix){const dt=(p.timestamp-fix.ts)/1000; if(dt>0) accel=clamp((s-fix.v)/dt,-6,5);}
+  if(fix){const dt=(p.timestamp-fix.ts)/1000; if(dt>0){accel=clamp((s-fix.v)/dt,-6,5); learn(accel);}}
   fix={v:s,c,ts:p.timestamp,t:performance.now()};
   $('msg').textContent='GPS受信中';
 }
@@ -203,6 +239,12 @@ document.addEventListener('visibilitychange',()=>{if(mode&&!document.hidden){kee
 
 $('gps').onclick=()=>{
   initAudio(); keepAwake(); mode='gps';
+  // iPhoneはタップした直後にセンサーの許可を求める必要がある
+  const listen=()=>window.addEventListener('devicemotion',onMotion);
+  if(window.DeviceMotionEvent){
+    if(DeviceMotionEvent.requestPermission) DeviceMotionEvent.requestPermission().then(r=>{if(r==='granted') listen();}).catch(()=>{});
+    else listen();
+  }
   if(!navigator.geolocation){$('msg').textContent='位置情報が使えません';return;}
   $('msg').textContent='GPSを待っています…';
   if(watch!=null) navigator.geolocation.clearWatch(watch);
